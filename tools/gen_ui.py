@@ -57,7 +57,8 @@ WIDGETS = ("slider", "knob", "fader", "switch", "empty", "text")
 OVERLAYS = ("knob", "menu")
 POLARITIES = ("auto", "unipolar", "bipolar")
 CONTROL_KEYS = ("param", "widget", "visibleWhen", "text", "overlay", "polarity")
-PAGE_KEYS = ("name", "controls", "background", "art")
+PAGE_KEYS = ("name", "controls", "background", "art", "key")
+MAX_SUBTABS_PER_KEY = 8
 ART_KEYS = ("image", "x", "y", "w", "h", "param", "frames", "animated", "visibleWhen")
 UI_KEYS = ("pages", "style", "kit", "knobImage", "knobFrames", "qlinkGroups", "mpe")
 KIT_KEYS = ("theme", "accent")
@@ -274,11 +275,25 @@ class Art:
 
 
 class Page:
-    def __init__(self, name, controls, background="", art=()):
+    def __init__(self, name, controls, background="", art=(), key=None):
         self.name = name
+        self.key = key  # optional function-key group: consecutive pages with the same key become sub-tabs
         self.background = background  # optional PNG file name (project assets/ folder), drawn behind the controls
         self.controls = controls  # list of Control, at most 16, in reading order
         self.art = list(art)      # list of Art, drawn in order over the background and under the controls
+
+
+def tab_slots(pages):
+    """(fnKeyIndex, fnKeySubIndex) for each page, both 0-based. Consecutive pages that share a "key"
+    sit on one function key; pressing that key again steps through them (sub-tabs)."""
+    slots = []
+    for i, pg in enumerate(pages):
+        if i > 0 and pg.key is not None and pg.key == pages[i - 1].key:
+            fn, sub = slots[-1]
+            slots.append((fn, sub + 1))
+        else:
+            slots.append((slots[-1][0] + 1 if slots else 0, 0))
+    return slots
 
 
 def check_keys(where, d, allowed):
@@ -490,7 +505,16 @@ def load_ui(path, table):
         if not isinstance(art_spec, list):
             fail(where, '"art" must be an array of pictures')
         art = [parse_art(a, table, "%s.art[%d]" % (where, ai)) for ai, a in enumerate(art_spec)]
-        pages.append(Page(name, controls, os.path.basename(bg), art))
+        key = pspec.get("key")
+        if key is not None and (not isinstance(key, str) or not key):
+            fail(where, '"key" must be a non-empty string; pages with the same "key" share a function key as sub-tabs')
+        if key is not None and any(p.key == key for p in pages) and pages[-1].key != key:
+            fail(where, 'pages with "key" "%s" must be next to each other in "pages"' % key,
+                 "Sub-tabs of one function key are the consecutive pages that share its key.")
+        pages.append(Page(name, controls, os.path.basename(bg), art, key))
+        if key is not None and sum(1 for p in pages if p.key == key) > MAX_SUBTABS_PER_KEY:
+            fail(where, 'more than %d pages share "key" "%s"; a function key holds at most %d sub-tabs'
+                 % (MAX_SUBTABS_PER_KEY, key, MAX_SUBTABS_PER_KEY))
 
     uses_kit = any(c.widget in KIT_WIDGETS for pg in pages for c in pg.controls)
     if kit is None and uses_kit:
@@ -1294,7 +1318,9 @@ def build_tui(pages, params, style, knob_image, frames, kit_assets, groups="colu
     replacements = [obj(("key", "Parameter %d" % i), ("value", v)) for i, v in sorted(strings.items())]
 
     tabs = []
+    slots = tab_slots(pages)
     for ti, page in enumerate(pages):
+        fn, sub = slots[ti]
         host = mpe is not None and mpe["page"] == ti
         extra = ()
         if host and mpe["button"]:
@@ -1303,7 +1329,7 @@ def build_tui(pages, params, style, knob_image, frames, kit_assets, groups="colu
             slots = [(SLOT_X[i % 4] + FOCUS_INSET, SLOT_Y[i // 4] + FOCUS_INSET, SLOT_W - 2 * FOCUS_INSET,
                       SLOT_H - 2 * FOCUS_INSET) for i, c in enumerate(page.controls) if c.widget != "empty"]
             extra = mpe_button_entries(mpe["spec"], style, mpe["button"], obstacles=slots)
-        tabs.append(obj(("version", 1), ("tabName", page.name), ("fnKeyIndex", ti), ("fnKeySubIndex", 0),
+        tabs.append(obj(("version", 1), ("tabName", page.name), ("fnKeyIndex", fn), ("fnKeySubIndex", sub),
                         ("componentDefinition", tab_component(page, style, extra) if extra else tab_component(page, style)),
                         ("qlinkBoundsData", qlink_rects(page, groups))))
         if host:
@@ -1324,14 +1350,16 @@ def build_tui(pages, params, style, knob_image, frames, kit_assets, groups="colu
 
 def build_qlinks(pages, params, groups="columns", mpe=None):
     entries = []
+    slots = tab_slots(pages)
     for ti, page in enumerate(pages):
+        fn, sub = slots[ti]
         assigned = {}
         for i, ctl in enumerate(page.controls):
             if ctl.param is not None:
                 row, col = divmod(i, 4)
                 assigned[slot_qlink(row, col)] = ctl.param.index
         qmap = Obj(("Q-Link %d" % q, assigned.get(q, -1)) for q in range(1, 17))
-        entries.append(obj(("Tab", ti + 1), ("SubTab", 1), ("Bank Direction", "RowTopDown" if groups == "rows" else "Column"), ("Q-Links", qmap)))
+        entries.append(obj(("Tab", fn + 1), ("SubTab", sub + 1), ("Bank Direction", "RowTopDown" if groups == "rows" else "Column"), ("Q-Links", qmap)))
         if mpe is not None and mpe["page"] == ti:
             # The MPE sub-page: a column of knobs per group (MIDI Settings: On, Zone, Channels, Bend Range top-down;
             # then one column per expression: On, Dest., Depth top-down).
@@ -1465,8 +1493,10 @@ def generate(params_path, ui_path, out_dir, assets_dir=None, quiet=False, kit_ca
                 if not os.path.isfile(os.path.join(assets_dir, a.image)):
                     print('gen_ui: WARNING: page "%s" art "%s" not found in %s; it will be missing on the MPC.'
                           % (pg.name, a.image, assets_dir))
-    if len(pages) > 6 and not quiet:
-        print("gen_ui: NOTE: %d pages; the MPC screen has six function keys, so tabs beyond the sixth are untested." % len(pages))
+    nkeys = tab_slots(pages)[-1][0] + 1 if pages else 0
+    if nkeys > 6 and not quiet:
+        print("gen_ui: NOTE: %d function keys used; the MPC screen has six, so tabs beyond the sixth are untested."
+              " Group pages onto one key as sub-tabs with \"key\" in ui.json." % nkeys)
 
     os.makedirs(out_dir, exist_ok=True)
     kit_dir, kit_assets = (kit_dir_for(kit, kit_cache, out_dir, make_ui_kit_mpe_assets() if mpe else ())
